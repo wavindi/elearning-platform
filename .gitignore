@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+
+# Secrets and runtime configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*password*
+*token*
+
+# Runtime data — never commit student/family data
+data/
+uploads/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+
+# Node / browser test artifacts
+node_modules/
+test-results/
+playwright-report/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,14 @@
+[Unit]
+Description=Step Academy FastAPI
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/elearning-platform/backend
+EnvironmentFile=/opt/elearning-platform/backend/.env
+ExecStart=/opt/elearning-platform/backend/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8922
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

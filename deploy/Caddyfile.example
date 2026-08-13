@@ -1,0 +1,22 @@
+example.com {
+    # Browser requests /elearning/api/*; FastAPI routes begin at /api/*.
+    handle /elearning/api* {
+        uri strip_prefix /elearning
+        reverse_proxy 127.0.0.1:8922
+    }
+
+    handle /elearning* {
+        root * /opt/elearning-platform/frontend
+        uri strip_prefix /elearning
+        try_files {path} {path}/ /index.html
+        file_server
+    }
+
+    encode gzip zstd
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+}
