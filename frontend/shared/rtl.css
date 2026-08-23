@@ -1,0 +1,6 @@
+/* Arabic RTL additions - loaded only by ar/ */
+html[dir="rtl"] body{text-align:right}html[dir="rtl"] .sidebar{left:auto;right:0}html[dir="rtl"] .content{margin-left:0;margin-right:255px}html[dir="rtl"] .nav button{text-align:right}html[dir="rtl"] .item,html[dir="rtl"] .top,html[dir="rtl"] .section-head,html[dir="rtl"] .lesson-row{direction:rtl}html[dir="rtl"] input,html[dir="rtl"] select,html[dir="rtl"] textarea{text-align:right}@media(max-width:780px){html[dir="rtl"] .content{margin-right:0}}
+
+.lang-switch{position:fixed;z-index:100;top:12px;left:12px;padding:8px 13px;border-radius:20px;background:#ffffffed;color:#5143c5;text-decoration:none;font-weight:900;box-shadow:0 5px 20px #1e28562a}
+
+@media(max-width:780px){html[dir="rtl"] .lang-switch{right:auto;left:10px}}

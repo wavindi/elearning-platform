@@ -20,3 +20,11 @@ jobs:
         env:
           STEP_DEV_MODE: 'true'
           STEP_JWT_SECRET: ci-test-secret-not-for-production
+  i18n:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/check_i18n.py

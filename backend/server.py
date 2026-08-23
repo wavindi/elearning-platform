@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import json, os, sqlite3, secrets, shutil
+import json, os, sqlite3, secrets, shutil, time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import bcrypt, jwt
-from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -21,16 +22,32 @@ if not SECRET:
  else: raise RuntimeError('STEP_JWT_SECRET is required when STEP_DEV_MODE is false')
 APP_PREFIX=os.getenv('STEP_APP_PREFIX','/elearning')
 ALLOWED_ORIGINS=[x.strip() for x in os.getenv('STEP_ALLOWED_ORIGINS','http://localhost:8000,http://127.0.0.1:8000').split(',') if x.strip()]
-app=FastAPI(title='Step Academy API',version='1.0.0',docs_url=None,redoc_url=None)
+app=FastAPI(title='Step Academy API',version='1.1.0',docs_url=None,redoc_url=None)
 app.add_middleware(CORSMiddleware,allow_origins=ALLOWED_ORIGINS,allow_methods=['*'],allow_headers=['*'])
 
+LOGIN_ATTEMPTS={}
+def rate_limited(key,limit=10,window=300):
+ dq=LOGIN_ATTEMPTS.setdefault(key,deque()); t=time.time()
+ while dq and t-dq[0]>window: dq.popleft()
+ if len(dq)>=limit: return True
+ dq.append(t); return False
+
 def now(): return datetime.now(timezone.utc).isoformat()
+def iso_utc(s):
+ try: d=datetime.fromisoformat(str(s).strip().replace('Z','+00:00'))
+ except ValueError: raise HTTPException(400,'Invalid date/time format')
+ if d.tzinfo is None: d=d.replace(tzinfo=timezone.utc)
+ return d.astimezone(timezone.utc).isoformat()
 def db():
  c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 def rows(cur): return [dict(x) for x in cur.fetchall()]
 def hashpw(p): return bcrypt.hashpw(p.encode(),bcrypt.gensalt()).decode()
 def checkpw(p,h): return bcrypt.checkpw(p.encode(),h.encode())
-def token(u): return jwt.encode({'sub':str(u['id']),'role':u['role'],'exp':datetime.now(timezone.utc)+timedelta(days=14)},SECRET,algorithm='HS256')
+TOKEN_DAYS=7
+def token(u):
+ jti=secrets.token_urlsafe(24); iat=datetime.now(timezone.utc); exp=iat+timedelta(days=TOKEN_DAYS)
+ c=db(); c.execute('INSERT INTO sessions(jti,user_id,expires_at) VALUES(?,?,?)',(jti,u['id'],exp.isoformat())); c.commit(); c.close()
+ return jwt.encode({'sub':str(u['id']),'role':u['role'],'jti':jti,'iat':iat,'exp':exp},SECRET,algorithm='HS256')
 def notify(c,user_ids,title,body,kind='info'):
  for uid in set(user_ids): c.execute('INSERT INTO notifications(user_id,title,body,kind,created_at) VALUES(?,?,?,?,?)',(uid,title,body,kind,now()))
 def targets(c,kind,target_id):
@@ -46,6 +63,7 @@ def targets(c,kind,target_id):
 def init():
  c=db(); c.executescript('''
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','teacher','parent','student')),grade TEXT,avatar TEXT,active INTEGER DEFAULT 1,created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS sessions(jti TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at TEXT NOT NULL,revoked_at TEXT,FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS parent_children(parent_id INTEGER,student_id INTEGER,PRIMARY KEY(parent_id,student_id),FOREIGN KEY(parent_id) REFERENCES users(id) ON DELETE CASCADE,FOREIGN KEY(student_id) REFERENCES users(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,description TEXT,created_at TEXT);
  CREATE TABLE IF NOT EXISTS group_members(group_id INTEGER,student_id INTEGER,PRIMARY KEY(group_id,student_id),FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE,FOREIGN KEY(student_id) REFERENCES users(id) ON DELETE CASCADE);
@@ -133,17 +151,20 @@ class SlotIn(BaseModel): start_at:str; end_at:str; topic:str='Math lesson'; meet
 class BookingAction(BaseModel): action:str; start_at:str|None=None; meeting_link:str|None=None; notes:str|None=None; recording_url:str|None=None; resource_url:str|None=None
 class ResourceIn(BaseModel): title:str; kind:str; url:str=''; description:str=''; target_kind:str; target_id:int
 class MessageIn(BaseModel): target_kind:str; target_id:int; title:str; body:str
-class ProgressIn(BaseModel): student_id:int; subject:str='Mathematics'; score:float; note:str=''
+class ProgressIn(BaseModel): student_id:int; subject:str='Mathematics'; score:float=Field(ge=0,le=100); note:str=''
 class CourseIn(BaseModel): title:str; description:str=''; grade:str=''; cover:str='📚'; lessons:list[dict]=[]
 class NoteIn(BaseModel): note:str
-class CorrectionIn(BaseModel): score:float; max_score:float; feedback:str=''
+class CorrectionIn(BaseModel): score:float=Field(ge=0); max_score:float=Field(gt=0); feedback:str=''
 class DirectLessonIn(BaseModel): start_at:str; end_at:str; topic:str; meeting_link:str=''; target_kind:str='student'; target_id:int
 
 def user(authorization:str|None=Header(None)):
  if not authorization or not authorization.startswith('Bearer '): raise HTTPException(401,'Please log in')
- try: payload=jwt.decode(authorization[7:],SECRET,algorithms=['HS256']); uid=int(payload['sub'])
+ try:
+  payload=jwt.decode(authorization[7:],SECRET,algorithms=['HS256']); uid=int(payload['sub']); jti=str(payload.get('jti',''))
  except Exception: raise HTTPException(401,'Session expired')
- c=db(); u=c.execute('SELECT id,name,email,role,grade,active,created_at FROM users WHERE id=?',(uid,)).fetchone(); c.close()
+ c=db()
+ if not jti or not c.execute('SELECT 1 FROM sessions WHERE jti=? AND revoked_at IS NULL AND expires_at>?',(jti,now())).fetchone(): c.close(); raise HTTPException(401,'Session expired')
+ u=c.execute('SELECT id,name,email,role,grade,active,created_at FROM users WHERE id=?',(uid,)).fetchone(); c.close()
  if not u or not u['active']: raise HTTPException(401,'Account unavailable')
  return dict(u)
 def staff(u=Depends(user)):
@@ -156,6 +177,12 @@ def visible_students(c,u):
  return [r[0] for r in c.execute('SELECT student_id FROM parent_children WHERE parent_id=?',(u['id'],))]
 def ensure_student(c,u,sid):
  if sid not in visible_students(c,u): raise HTTPException(403,'This student is not linked to your account')
+def resource_visible(c,u,r):
+ if u['role'] in ('admin','teacher'): return True
+ sids=visible_students(c,u)
+ ok=r['target_kind']=='all' or (r['target_kind']=='student' and r['target_id'] in sids)
+ if not ok and r['target_kind']=='group': ok=any(c.execute('SELECT 1 FROM group_members WHERE group_id=? AND student_id=?',(r['target_id'],sid)).fetchone() for sid in sids)
+ return ok
 
 @app.get('/api/health')
 def health(): return {'status':'ok','service':'Step Academy','dev_mode':DEV_MODE}
@@ -170,11 +197,23 @@ def dev_login(role:str):
  return {'token':token(u),'user':{k:u[k] for k in ('id','name','email','role','grade')}}
 @app.post('/api/auth/login')
 def login(x:Login):
- c=db(); u=c.execute('SELECT * FROM users WHERE lower(email)=lower(?) AND active=1',(x.email.strip(),)).fetchone(); c.close()
+ key='login:'+x.email.strip().lower()
+ if rate_limited(key): raise HTTPException(429,'Too many attempts. Try again later.')
+ c=db(); c.execute('DELETE FROM sessions WHERE expires_at<?',(now(),)); u=c.execute('SELECT * FROM users WHERE lower(email)=lower(?) AND active=1',(x.email.strip(),)).fetchone(); c.close()
  if not u or not checkpw(x.password,u['password_hash']): raise HTTPException(401,'Incorrect email or password')
+ LOGIN_ATTEMPTS.pop(key,None)
  return {'token':token(u),'user':{k:u[k] for k in ('id','name','email','role','grade')}}
+@app.post('/api/auth/logout')
+def logout(u=Depends(user),authorization:str|None=Header(None)):
+ jti=''
+ try: jti=str(jwt.decode((authorization or '')[7:],SECRET,algorithms=['HS256']).get('jti',''))
+ except Exception: pass
+ if jti:
+  c=db(); c.execute('UPDATE sessions SET revoked_at=? WHERE jti=? AND revoked_at IS NULL',(now(),jti)); c.commit(); c.close()
+ return {'ok':True}
 @app.post('/api/auth/register-parent')
-def register(x:Register):
+def register(x:Register,request:Request):
+ if rate_limited('register:'+(request.client.host if request.client else 'unknown'),limit=10,window=3600): raise HTTPException(429,'Too many registrations from this address.')
  c=db()
  try:
   pe=x.parent_email.strip().lower(); ce=f"child.{secrets.token_hex(3)}@step.local"
@@ -242,7 +281,7 @@ def get_tests(u=Depends(user)):
  c.close(); return out
 @app.post('/api/tests')
 def create_test(x:TestIn,u=Depends(staff)):
- c=db(); cur=c.execute('INSERT INTO tests(title,grade,description,deadline,questions_json,created_at) VALUES(?,?,?,?,?,?)',(x.title,x.grade,x.description,x.deadline,json.dumps(x.questions),now())); c.commit(); c.close(); return {'id':cur.lastrowid}
+ c=db(); cur=c.execute('INSERT INTO tests(title,grade,description,deadline,questions_json,created_at) VALUES(?,?,?,?,?,?)',(x.title,x.grade,x.description,iso_utc(x.deadline) if x.deadline else None,json.dumps(x.questions),now())); c.commit(); c.close(); return {'id':cur.lastrowid}
 @app.post('/api/tests/{tid}/assign')
 def assign_test(tid:int,x:AssignIn,u=Depends(staff)):
  c=db(); c.execute('INSERT INTO test_assignments(test_id,target_kind,target_id,assigned_at) VALUES(?,?,?,?)',(tid,x.target_kind,x.target_id,now())); ids=targets(c,x.target_kind,x.target_id); notify(c,ids,'New math test assigned','A new test is ready in your dashboard.','test'); c.commit(); c.close(); return {'assigned':len(ids)}
@@ -251,11 +290,15 @@ def submit_test(tid:int,x:AttemptIn,u=Depends(user)):
  if u['role']!='student': raise HTTPException(403,'Student account required')
  c=db(); t=c.execute('SELECT questions_json FROM tests WHERE id=?',(tid,)).fetchone()
  if not t: raise HTTPException(404,'Test not found')
+ gids=[r[0] for r in c.execute('SELECT group_id FROM group_members WHERE student_id=?',(u['id'],))]
+ assigned=c.execute("SELECT 1 FROM test_assignments WHERE test_id=? AND ((target_kind='student' AND target_id=?) OR target_kind='all')",(tid,u['id'])).fetchone() or (gids and c.execute("SELECT 1 FROM test_assignments WHERE test_id=? AND target_kind='group' AND target_id IN (%s)"%(','.join('?'*len(gids))),(tid,*gids)).fetchone())
+ if not assigned: raise HTTPException(403,'This test is not assigned to you')
+ if c.execute('SELECT 1 FROM test_attempts WHERE test_id=? AND student_id=?',(tid,u['id'])).fetchone(): raise HTTPException(409,'You already submitted this test')
  qs=json.loads(t[0]); score=0; maximum=0
  for i,q in enumerate(qs):
   pts=float(q.get('points',1)); maximum+=pts
   if q.get('type')=='mcq' and str(x.answers.get(str(i),'')).strip().lower()==str(q.get('answer','')).strip().lower():score+=pts
- c.execute('INSERT OR REPLACE INTO test_attempts(test_id,student_id,answers_json,auto_score,max_score,status,submitted_at) VALUES(?,?,?,?,?,?,?)',(tid,u['id'],json.dumps(x.answers),score,maximum,'submitted',now()))
+ c.execute('INSERT INTO test_attempts(test_id,student_id,answers_json,auto_score,max_score,status,submitted_at) VALUES(?,?,?,?,?,?,?)',(tid,u['id'],json.dumps(x.answers),score,maximum,'submitted',now()))
  parents=[r[0] for r in c.execute('SELECT parent_id FROM parent_children WHERE student_id=?',(u['id'],))]; teachers=[r[0] for r in c.execute("SELECT id FROM users WHERE role IN ('admin','teacher')")]; notify(c,parents+teachers,'Test completed',f'{u["name"]} submitted a mathematics test.','result'); c.commit(); c.close(); return {'score':score,'max_score':maximum}
 
 @app.get('/api/slots')
@@ -265,7 +308,7 @@ def slots(u=Depends(user)):
  c.close(); return out
 @app.post('/api/slots')
 def add_slot(x:SlotIn,u=Depends(staff)):
- c=db(); cur=c.execute('INSERT INTO slots(start_at,end_at,topic,meeting_link,created_at) VALUES(?,?,?,?,?)',(x.start_at,x.end_at,x.topic,x.meeting_link,now())); c.commit(); c.close(); return {'id':cur.lastrowid}
+ c=db(); cur=c.execute('INSERT INTO slots(start_at,end_at,topic,meeting_link,created_at) VALUES(?,?,?,?,?)',(iso_utc(x.start_at),iso_utc(x.end_at),x.topic,x.meeting_link,now())); c.commit(); c.close(); return {'id':cur.lastrowid}
 @app.post('/api/slots/{sid}/book')
 def book(sid:int,u=Depends(user)):
  if u['role'] not in ('student','parent'): raise HTTPException(403)
@@ -279,18 +322,15 @@ def manage_slot(sid:int,x:BookingAction,u=Depends(staff)):
  c=db(); slot=c.execute('SELECT * FROM slots WHERE id=?',(sid,)).fetchone();
  if not slot: raise HTTPException(404)
  status={'accept':'booked','cancel':'cancelled','complete':'completed','reschedule':'booked'}.get(x.action,slot['status'])
- c.execute('UPDATE slots SET status=?,start_at=COALESCE(?,start_at),meeting_link=COALESCE(?,meeting_link),notes=COALESCE(?,notes),recording_url=COALESCE(?,recording_url),resource_url=COALESCE(?,resource_url) WHERE id=?',(status,x.start_at,x.meeting_link,x.notes,x.recording_url,x.resource_url,sid))
+ c.execute('UPDATE slots SET status=?,start_at=COALESCE(?,start_at),meeting_link=COALESCE(?,meeting_link),notes=COALESCE(?,notes),recording_url=COALESCE(?,recording_url),resource_url=COALESCE(?,resource_url) WHERE id=?',(status,iso_utc(x.start_at) if x.start_at else None,x.meeting_link,x.notes,x.recording_url,x.resource_url,sid))
  if slot['student_id']: notify(c,targets(c,'student',slot['student_id']),'Lesson updated',f'Your lesson was {status}.','lesson')
  c.commit(); c.close(); return {'status':status}
 
 @app.get('/api/resources')
 def get_resources(u=Depends(user)):
- c=db(); sids=visible_students(c,u); out=[]
+ c=db(); out=[]
  for r in rows(c.execute('SELECT * FROM resources ORDER BY created_at DESC')):
-  if u['role'] in ('admin','teacher'): out.append(r); continue
-  ok=r['target_kind']=='all' or (r['target_kind']=='student' and r['target_id'] in sids)
-  if not ok and r['target_kind']=='group': ok=any(c.execute('SELECT 1 FROM group_members WHERE group_id=? AND student_id=?',(r['target_id'],sid)).fetchone() for sid in sids)
-  if ok: out.append(r)
+  if resource_visible(c,u,r): out.append(r)
  c.close(); return out
 @app.post('/api/resources')
 def add_resource(x:ResourceIn,u=Depends(staff)):
@@ -306,6 +346,8 @@ async def upload_resource(title:str=Form(...),description:str=Form(''),target_ki
 def get_file(name:str,u=Depends(user)):
  safe=Path(name).name; p=UPLOADS/safe
  if not p.exists(): raise HTTPException(404)
+ c=db(); rec=c.execute('SELECT target_kind,target_id FROM resources WHERE file_path=?',(safe,)).fetchone(); allowed=bool(rec) and resource_visible(c,u,dict(rec)); c.close()
+ if not allowed: raise HTTPException(403,'You do not have access to this file')
  return FileResponse(p)
 
 @app.get('/api/messages')
@@ -386,18 +428,19 @@ def direct_lesson(x:DirectLessonIn,u=Depends(staff)):
  else:students=[r[0] for r in c.execute("SELECT id FROM users WHERE role='student'")]
  ids=[]
  for sid in students:
-  cur=c.execute('INSERT INTO slots(start_at,end_at,status,topic,meeting_link,student_id,created_at) VALUES(?,?,?,?,?,?,?)',(x.start_at,x.end_at,'booked',x.topic,x.meeting_link,sid,now())); ids.append(cur.lastrowid)
+  cur=c.execute('INSERT INTO slots(start_at,end_at,status,topic,meeting_link,student_id,created_at) VALUES(?,?,?,?,?,?,?)',(iso_utc(x.start_at),iso_utc(x.end_at),'booked',x.topic,x.meeting_link,sid,now())); ids.append(cur.lastrowid)
  notify(c,[x for sid in students for x in targets(c,'student',sid)],'New lesson scheduled',x.topic,'lesson'); c.commit(); c.close(); return {'created':len(ids)}
 
 @app.patch('/api/tests/{tid}/attempts/{sid}')
 def correct_attempt(tid:int,sid:int,x:CorrectionIn,u=Depends(staff)):
+ if x.score>x.max_score: raise HTTPException(400,'Score cannot exceed max_score')
  c=db(); cur=c.execute("UPDATE test_attempts SET auto_score=?,max_score=?,status='corrected',teacher_feedback=? WHERE test_id=? AND student_id=?",(x.score,x.max_score,x.feedback,tid,sid))
  if not cur.rowcount:raise HTTPException(404,'Attempt not found')
  notify(c,targets(c,'student',sid),'Test corrected',x.feedback or f'Result: {x.score}/{x.max_score}','result'); c.commit(); c.close(); return {'ok':True}
 
 @app.get('/api/overview')
 def overview(u=Depends(user)):
- c=db(); ids=visible_students(c,u); q=','.join('?'*len(ids)) or 'NULL'; utc=now(); today=datetime.now(timezone.utc).date().isoformat()
+ c=db(); ids=visible_students(c,u); utc=now(); today=datetime.now(timezone.utc).date().isoformat()
  if u['role'] in ('admin','teacher'):
   data={'role':'teacher','students':c.execute("SELECT COUNT(*) FROM users WHERE role='student'").fetchone()[0],'groups':c.execute('SELECT COUNT(*) FROM groups').fetchone()[0],'today_lessons':c.execute("SELECT COUNT(*) FROM slots WHERE status='booked' AND substr(start_at,1,10)=?",(today,)).fetchone()[0],'tests_to_correct':c.execute("SELECT COUNT(*) FROM test_attempts WHERE status='submitted'").fetchone()[0],'messages':c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]}
  else:
@@ -410,6 +453,10 @@ def overview(u=Depends(user)):
 
 @app.get('/api/dashboard')
 def dashboard(u=Depends(user)):
- c=db(); ids=visible_students(c,u); q=','.join('?'*len(ids)) or 'NULL'; today=now()
- data={'students':len(ids),'available_slots':c.execute("SELECT COUNT(*) FROM slots WHERE status='available' AND start_at>=?",(today,)).fetchone()[0],'upcoming_lessons':c.execute(f"SELECT COUNT(*) FROM slots WHERE status='booked' AND start_at>=? AND student_id IN ({q})",(today,*ids)).fetchone()[0] if ids else 0,'resources':len(get_resources(u)),'messages':len(get_messages(u)),'unread':c.execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0]}
+ c=db(); ids=visible_students(c,u); q=','.join('?'*len(ids)) or 'NULL'; today=now(); data={'students':len(ids),'available_slots':c.execute("SELECT COUNT(*) FROM slots WHERE status='available' AND start_at>=?",(today,)).fetchone()[0],'upcoming_lessons':c.execute(f"SELECT COUNT(*) FROM slots WHERE status='booked' AND start_at>=? AND student_id IN ({q})",(today,*ids)).fetchone()[0] if ids else 0,'resources':len(get_resources(u)),'messages':len(get_messages(u)),'unread':c.execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0]}
+ c.close(); return data
+
+@app.get('/api/badges')
+def badges(u=Depends(user)):
+ c=db(); data={'unread':c.execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0],'todo':c.execute("SELECT COUNT(*) FROM test_attempts WHERE status='submitted'").fetchone()[0] if u['role'] in ('admin','teacher') else 0}
  c.close(); return data

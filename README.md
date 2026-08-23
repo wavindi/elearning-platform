@@ -32,11 +32,12 @@ A bilingual, mobile-first mathematics teaching platform with dedicated **teacher
 
 ## Languages
 
-- `frontend/en/` — complete English LTR experience
-- `frontend/ar/` — complete Arabic RTL experience
+- `frontend/en/` — English LTR
+- `frontend/fr/` — French LTR
+- `frontend/ar/` — Arabic RTL
 - `frontend/index.html` — language selector
 
-Both languages share the same backend and database.
+All three locales run the **same shared core** (`shared/app.js`, `shared/app.css`) and translate at runtime through per-locale `i18n.js` dictionaries (`shared/localize.js`). Both languages share the same backend and database. Run `python scripts/check_i18n.py` to validate dictionary health.
 
 ## Stack
 
@@ -64,12 +65,17 @@ SQLite + private upload directory
 ```text
 frontend/
 ├── index.html
+├── shared/
+│   ├── app.css
+│   ├── app.js
+│   ├── localize.js
+│   └── rtl.css
 ├── en/
 │   ├── index.html
+│   ├── i18n.js
 │   └── architecture.html
-└── ar/
-    ├── index.html
-    └── architecture.html
+├── fr/ (same shape as en/)
+└── ar/ (same shape as en/)
 backend/
 ├── server.py
 ├── requirements.txt
@@ -79,6 +85,8 @@ deploy/
 ├── Caddyfile.example
 ├── run-local.sh
 └── step-academy.service
+scripts/
+└── check_i18n.py
 docs/
 └── ARCHITECTURE.md
 ```
@@ -111,7 +119,7 @@ python3 -m venv .venv
 STEP_DEV_MODE=true STEP_JWT_SECRET=test-secret .venv/bin/pytest -q
 ```
 
-The tests cover authentication, family privacy, courses, tests, lesson booking, resources, messages, progress, and role authorization.
+The tests cover authentication, badges, family privacy, courses, tests, lesson booking, resources, messages, progress, and role authorization.
 
 ## Deployment
 

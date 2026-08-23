@@ -17,14 +17,24 @@ Teacher / Parent / Student
 
 ## Frontend
 
-The frontend is a responsive single-page application implemented separately for English and Arabic:
+The frontend is a responsive single-page application built from **one shared core** with per-language runtime localization:
 
-- English: LTR
-- Arabic: RTL with a safe DOM localization layer
+- `shared/app.css` — design tokens and all styles (mobile-first, safe-area aware)
+- `shared/rtl.css` — Arabic-only RTL overrides, loaded by `ar/`
+- `shared/app.js` — the complete application logic in English (router, views, forms)
+- `shared/localize.js` — safe DOM localization layer; each locale ships an `i18n.js` dictionary (`window.I18N`) and text is translated at runtime, including dynamically rendered views (via MutationObserver)
+- `en/`, `fr/`, `ar/` — thin shells holding the localized static chrome plus their dictionary
+
+Design properties:
+
+- English: LTR · French: LTR · Arabic: full RTL
 - Desktop: fixed sidebar and multi-column dashboard
 - Mobile: hidden desktop sidebar, horizontally scrollable full-role bottom navigation, single-column content, bottom-sheet forms, safe-area support
+- UX layer: skeleton loaders on every view, friendly empty states with calls to action, busy-state submit buttons, optimistic lesson booking, celebration feedback for high test scores
+- Dynamic layer: unread notification badges poll `/api/badges` every 15 seconds while the tab is visible; student dashboards compute stars, points and weekly streaks from real attempt data
+- Teacher efficiency: correction queue of unmarked written answers, bulk assignment to several students/groups at once, client-side student search
 
-Each role receives a dedicated menu and dashboard.
+Each role receives a dedicated menu and dashboard. Translation dictionaries are validated by `scripts/check_i18n.py`.
 
 ## Backend modules
 
@@ -41,11 +51,12 @@ The FastAPI modular monolith includes:
 9. Resources and uploads
 10. Messages and announcements
 11. Progress entries and teacher notes
-12. Notifications and dashboard summaries
+12. Notifications, badge polling, and dashboard summaries
 
 ## Database tables
 
 - `users`
+- `sessions` (JWT `jti` revocation)
 - `parent_children`
 - `groups`
 - `group_members`
