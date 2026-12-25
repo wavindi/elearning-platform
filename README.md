@@ -1,5 +1,7 @@
 # Step Academy — E-Learning Platform
 
+[![tests](https://github.com/wavindi/elearning-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/wavindi/elearning-platform/actions/workflows/tests.yml)
+
 A bilingual, mobile-first mathematics teaching platform with dedicated **teacher**, **parent**, and **student** portals.
 
 ## Features
@@ -112,6 +114,19 @@ STEP_DEV_MODE=true STEP_JWT_SECRET=test-secret .venv/bin/pytest -q
 ```
 
 The tests cover authentication, family privacy, courses, tests, lesson booking, resources, messages, progress, and role authorization.
+
+### Browser tests
+
+Playwright opens the real pages, in English and Arabic, on desktop and phone sizes. With the backend's virtual environment active:
+
+```bash
+cd e2e
+npm ci
+npx playwright install chromium
+npm test
+```
+
+Each run starts its own server with a temporary demo database.
 
 ## Deployment
 
